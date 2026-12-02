@@ -30,13 +30,14 @@ genuine untested error path**.
 ## CI measurement (this repo)
 
 The Coverage workflow measures this repo's ported suite (Clang 22 on Ubuntu) with the
-report scoped to `async_mutex.hpp` only. Latest CI figures:
+report scoped to `async_mutex.hpp` only. Figures for the #544 sync (local run of the CI
+commands, Clang 22):
 
-| Metric   | This repo (CI)     | Origin (fixpp 058)                  |
+| Metric   | This repo          | Origin (fixpp 058)                  |
 |----------|--------------------|-------------------------------------|
-| Line     | ~91.0% (810/890)   | 91.1%                               |
-| Branch   | ~78.0% (138/177)   | 72.3% raw (≈ 78.6% artifact-adjusted) |
-| Function | 45/47              | 27/29                               |
+| Line     | ~92.5% (829/896)   | 91.1%                               |
+| Branch   | ~78.7% (144/183)   | 72.3% raw (≈ 78.6% artifact-adjusted) |
+| Function | 49/51              | 27/29                               |
 
 Two reconciliations with the origin figures above:
 
@@ -60,6 +61,21 @@ returns). Two regions read as uncovered only as measurement artifacts: the
 mis-attribution, same class as `push_residual`) and the `#ifdef`-gated
 `test_seam_mutable_slot` accessor (present only because seam-ON binaries are in the
 merge). No uncovered line is a genuine untested error path.
+
+## Why branch coverage is not 100%
+
+The merged lcov report lists 32 uncovered branch outcomes (144/176; the summary above
+counts some twice, per instantiation). Every one is accounted for:
+
+| Count | Where | Why |
+|------:|-------|-----|
+| 4 | `mr != nullptr`, the bump-counter CAS retry, a residual-walk phase check, a seam-hook null check | Measurement artifact: covered when each test binary is measured against its own profile (148/176, 84.1%). Merging seam-ON and seam-OFF builds of the same inline functions makes llvm-cov discard part of the data. |
+| 12 | Impossible-state traps and their `assert`s; the destructor guard | Taking them calls `std::terminate()`, so no profile is written. Witnessed by death tests. |
+| 10 | W-1, W-4 (5), W-5, W-6, W-7, W-11 | Waived with proof in the ledger below. |
+| 2 | `while (true)` exit; a seam-hook null check | No such edge in the code; test scaffolding only. |
+| 4 | `push_residual(nullptr)`; `unlock()` seeing a waiter-list-free `not_locked`; `slot_allocator::deallocate` of a foreign pointer; drain with no holder and no resumer but a non-empty list | Both `push_residual` callers check for null; a holder keeps `state_` != `not_locked`; the other two need a caller to break the documented contract. |
+
+Reaching 100% would mean deleting the defensive traps or testing undefined behaviour.
 
 ## Why uncovered ≠ untested — the four buckets
 

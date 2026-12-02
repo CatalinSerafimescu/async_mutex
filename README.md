@@ -41,7 +41,7 @@ It is designed for latency-sensitive, allocation-disciplined systems (it was ext
 
 ## Testing & coverage
 
-The full `sync_*` test matrix (46 tests) — uncontended/contended latency, FIFO fairness, cancellation, strand-reap/drain, PMR fallback, the layout golden, and dedicated ASan/UBSan/TSan lanes — runs on every CI platform. Header coverage is **~91% line / ~78% branch** (scoped to `async_mutex.hpp`, the only production code). The remaining uncovered lines are defensive `std::terminate()` traps (witnessed by death tests) plus a few unreachable/uninjectable arms — each carries a written waiver in [docs/COVERAGE.md](docs/COVERAGE.md), so no uncovered line is a genuine untested path.
+The full `sync_*` test matrix (48 tests) — uncontended/contended latency, FIFO fairness, cancellation, strand-reap/drain, PMR fallback, the layout golden, and dedicated ASan/UBSan/TSan lanes — runs on every CI platform. Header coverage is **~92% line / ~79% branch** (scoped to `async_mutex.hpp`, the only production code). The remaining uncovered lines are defensive `std::terminate()` traps (witnessed by death tests) plus a few unreachable/uninjectable arms — each carries a written waiver in [docs/COVERAGE.md](docs/COVERAGE.md), so no uncovered line is a genuine untested path.
 
 ## Requirements
 

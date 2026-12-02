@@ -29,10 +29,9 @@ Extensions over that core:
 
 ## Erratum E-1 — frame-local awaiter (zero global heap)
 
-The `async_mutex_awaiter` is a frame-local variable inside `async_lock()`'s own
-coroutine frame — **not** separately heap-allocated via global `operator new`.
-The Asio completion handler produced by `use_awaitable` is stored via
-placement-new into the awaiter's inline `slot_storage_` buffer (32 B). This
+The `async_mutex_awaiter` is a frame-local variable (since E-6, the member of a
+`detail::lock_frame`) — **not** separately heap-allocated via global
+`operator new`. The Asio completion handler is stored via placement-new into the awaiter's inline `slot_storage_` buffer (32 B). This
 achieves zero global heap allocation on both the uncontended and contended paths
 when `mr == nullptr` and the coroutine HALO elision fires.
 
@@ -64,6 +63,18 @@ memory-safe even for a waiter resumed on a different executor.
 - Drain overlap with another thread's `async_lock` / `unlock` is **undefined**.
 - Ordinary cross-thread `async_lock` / `unlock` contention (outside a drain)
   stays supported.
+
+## Erratum E-6 (fixpp#544) — frameless lock op
+
+The awaiter lives in a caller-owned `detail::lock_frame`, and the lock is a
+`deferred` operation that the caller `co_await`s directly, through the one
+sequence `CATSERAF_DETAIL_CO_AWAIT_LOCK` defines (internal, not supported API).
+`async_lock()` is a thin coroutine over that macro, so its own frame holds its
+`lock_frame`. The public API and the E-5 reap/drain model are unchanged.
+
+The origin also pins `ASIO_RECYCLING_ALLOCATOR_CACHE_SIZE` project-wide through a
+guard header. That is a fixpp build policy, not a property of the mutex, and is
+deliberately not carried over: this header works with Asio's default.
 
 ## Layout golden
 
