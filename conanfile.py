@@ -3,7 +3,7 @@ from conan import ConanFile
 
 class AsyncMutexConan(ConanFile):
     name = "async-mutex"
-    version = "0.1.0"
+    version = "0.2.0"
 
     settings = "os", "compiler", "build_type", "arch"
 

@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.28)
 
-project(async_mutex VERSION 0.1.0 LANGUAGES CXX)
+project(async_mutex VERSION 0.2.0 LANGUAGES CXX)
 
 include(CMakePackageConfigHelpers)
 include(GNUInstallDirs)
