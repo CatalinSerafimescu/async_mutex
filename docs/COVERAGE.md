@@ -73,7 +73,7 @@ counts some twice, per instantiation). Every one is accounted for:
 | 12 | Impossible-state traps and their `assert`s; the destructor guard | Taking them calls `std::terminate()`, so no profile is written. Witnessed by death tests. |
 | 10 | W-1, W-4 (5), W-5, W-6, W-7, W-11 | Waived with proof in the ledger below. |
 | 2 | `while (true)` exit; a seam-hook null check | No such edge in the code; test scaffolding only. |
-| 4 | `push_residual(nullptr)`; `unlock()` seeing a waiter-list-free `not_locked`; `slot_allocator::deallocate` of a foreign pointer; drain with no holder and no resumer but a non-empty list | Both `push_residual` callers check for null; a holder keeps `state_` != `not_locked`; the other two need a caller to break the documented contract. |
+| 4 | `push_residual(nullptr)`; `unlock()` seeing `not_locked`; `slot_allocator::deallocate` of a foreign pointer; drain with no holder and no resumer but a non-empty list | Both `push_residual` callers check for null; a holder keeps `state_` != `not_locked`; the other two need a caller to break the documented contract. |
 
 Reaching 100% would mean deleting the defensive traps or testing undefined behaviour.
 
