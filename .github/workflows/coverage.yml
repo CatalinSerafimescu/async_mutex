@@ -128,12 +128,13 @@ jobs:
           echo "Header line coverage:   ${LINE_PCT}%"
           echo "Header branch coverage: ${BRANCH_PCT}%"
 
-          # Non-brittle floor: origin (fixpp 058) measured 91.1% line / 72.3%
-          # branch on this exact header. Fail only if the ported suite drifts
-          # materially below that, not on an exact-match regression.
-          awk -v l="$LINE_PCT" -v b="$BRANCH_PCT" 'BEGIN { exit !(l < 90 || b < 71) }' && \
-            { echo "::error::Header coverage below floor (line ${LINE_PCT}% < 90% or branch ${BRANCH_PCT}% < 71%) — baseline was 91.1% line / 72.3% branch."; exit 1; }
-          echo "Header coverage meets the floor (line >= 90%, branch >= 71%)."
+          # Floor just under the lowest values seen with unchanged sources.
+          # Race-dependent arms move the result between runs: lines 91.74-92.52%
+          # and branches 78.14-79.78% over 6 CI and 30 local runs (2026-12-02).
+          # An exact-match floor would fail at random. Raise it with coverage.
+          awk -v l="$LINE_PCT" -v b="$BRANCH_PCT" 'BEGIN { exit !(l < 91 || b < 77) }' && \
+            { echo "::error::Header coverage below floor (line ${LINE_PCT}% < 91% or branch ${BRANCH_PCT}% < 77%)."; exit 1; }
+          echo "Header coverage meets the floor (line >= 91%, branch >= 77%)."
 
       - name: Generate LCOV report (header only)
         run: |
