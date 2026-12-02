@@ -29,7 +29,7 @@
 // ─────────────────────────────────────────────────────────────────────────────
 //
 // The state-machine invariants, the layout golden, and the errata history
-// (E-1..E-5) that shaped this implementation are recorded in docs/DESIGN.md.
+// (E-1..E-6) that shaped this implementation are recorded in docs/DESIGN.md.
 // The in-line comments below retain the original erratum/task anchors that
 // document each load-bearing invariant.
 
@@ -52,14 +52,18 @@
 // ASIO — standalone asio/1.38.0 (Conan dep).
 #include <asio/any_io_executor.hpp>
 #include <asio/as_tuple.hpp>
+#include <asio/associated_cancellation_slot.hpp>
+#include <asio/associated_executor.hpp>
 #include <asio/async_result.hpp>
 #include <asio/awaitable.hpp>
 #include <asio/cancellation_signal.hpp>
 #include <asio/cancellation_state.hpp>
 #include <asio/cancellation_type.hpp>
+#include <asio/deferred.hpp>
 #include <asio/dispatch.hpp>
 #include <asio/error.hpp>
 #include <asio/post.hpp>
+#include <asio/system_error.hpp>
 #include <asio/this_coro.hpp>
 #include <asio/use_awaitable.hpp>
 
@@ -147,6 +151,12 @@ class slot_allocator;
 struct async_mutex_awaiter;
 struct waiter_record;
 
+// The frameless lock op (fixpp#544 §2.3). Defined after async_mutex_awaiter;
+// CATSERAF_DETAIL_CO_AWAIT_LOCK below is the only supported way to use them.
+struct lock_frame;
+inline auto async_lock_op(async_mutex& mutex, lock_frame& frame,
+                          std::pmr::memory_resource* mr) noexcept;
+
 }  // namespace detail
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -188,7 +198,7 @@ public:
     // ─────────────────────────────────────────────────────────────────────────
 
     // async_lock — acquire the mutex asynchronously.
-    // EXACT signature per [2f §4.1] lines 505-506, contracts/async_mutex.hpp.
+    // EXACT signature per [2f §4.1]'s async_lock declaration, contracts/async_mutex.hpp.
     // mr == nullptr → embedded awaiter (HALO-eligible); mr != nullptr → PMR.
     //
     // Erratum E-1 conformance: async_lock is itself an asio::awaitable<>
@@ -202,7 +212,7 @@ public:
     // ─────────────────────────────────────────────────────────────────────────
 
     // cancel_and_drain — drain the mutex of all current and future acquisitions.
-    // EXACT signature per [2f §4.1] lines 579-580, contracts/async_mutex.hpp.
+    // EXACT signature per [2f §4.1]'s cancel_and_drain declaration, contracts/async_mutex.hpp.
     //
     // NARROWED contract (Erratum E-5 / 048):
     //   - Must be called on the owning strand, co-located with all
@@ -399,8 +409,16 @@ private:
     // Per-mutex completion policy (immutable after construction).
     completion_policy const policy_{completion_policy::dispatch};
 
+    // The lock op's initiation (fixpp#544 §2.3): a `deferred` operation the
+    // caller awaits from its own frame. A member, because the body reads
+    // private state and constructs async_lock_guard{this}. Reached only
+    // through detail::async_lock_op.
+    auto lock_op_(detail::lock_frame& frame, std::pmr::memory_resource* mr) noexcept;
+
     friend struct detail::async_mutex_awaiter;
     friend struct detail::waiter_record;
+    friend auto detail::async_lock_op(async_mutex& mutex, detail::lock_frame& frame,
+                                      std::pmr::memory_resource* mr) noexcept;
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -488,14 +506,17 @@ namespace detail {
 //
 // Erratum E-4 (2026-05-19): asio 1.36.0's cancellation_slot has NO
 // allocator-binding hook (cancellation_signal::prepare_memory ->
-// thread_info_base::allocate(cancellation_signal_tag); a per-thread recycling
-// cache, not bind_allocator-aware). slot_allocator is therefore NOT bound to
+// thread_info_base::allocate(cancellation_signal_tag); asio's recycling cache,
+// not bind_allocator-aware). slot_allocator is therefore NOT bound to
 // the cancellation slot. It is retained as the typed, Allocator-shaped
 // storage-policy wrapper for the allocation 2f *does* control — the
 // waiter_record fallback — and is unit-verified by §9 seam #21 in isolation.
-// The cancellation-handler closure uses asio's per-thread recycler (zero
-// global new/delete in steady state by construction; one-time per-thread
-// first-touch is §6.4 bench-soft).
+// The cancellation-handler closure uses asio's recycler (zero global
+// new/delete in steady state by construction; the first touch in each
+// scheduler call is §6.4 bench-soft). Erratum E-6 corrects E-4's scope: the
+// cache lives for one scheduler call (an io_context run-family call), not
+// for the thread, and holds ASIO_RECYCLING_ALLOCATOR_CACHE_SIZE slots per
+// purpose (asio's default unless the consumer's build defines it).
 //
 // Three exhaustive cases (post-E-4, re-anchored to waiter_record storage):
 //   case 1 (mr == nullptr): the per-mutex waiter_pool_ arm (E-2) — modelled
@@ -506,8 +527,9 @@ namespace detail {
 //          modelled here by forwarding allocate/deallocate to mr; mr
 //          exhaustion -> std::bad_alloc -> trap -> lock_alloc_failed.
 //
-// The production waiter_record allocation lives inline in async_lock()
-// (per-mutex waiter_pool_ freelist / pmr_waiter_block) and realises the same
+// The production waiter_record allocation lives inline in the lock op's
+// initiation, async_mutex::lock_op_ (per-mutex waiter_pool_ freelist /
+// pmr_waiter_block), and realises the same
 // three cases directly; slot_allocator carries the policy for seam #21.
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -554,21 +576,20 @@ private:
 
 // ─────────────────────────────────────────────────────────────────────────────
 // async_mutex_awaiter — intrusive waiter node (full definition).
-// One node per in-flight contended async_lock() call.
+// One node per in-flight contended lock op.
 //
 // Erratum E-1 conformance (2026-05-18):
-//   The awaiter is a frame-local variable inside async_lock()'s coroutine frame
-//   (NOT separately heap-allocated via global operator new). The asio completion
-//   handler is stored via placement-new into the 32-byte slot_storage_ buffer,
-//   making the contended path zero-global-heap when mr==nullptr + HALO fires.
+//   The awaiter is frame-local: it is the member of a detail::lock_frame that
+//   lives in the awaiting coroutine's frame (fixpp#544 §2.3), NOT separately
+//   heap-allocated via global operator new. The asio completion handler is
+//   stored via placement-new into the 32-byte slot_storage_ buffer, making the
+//   contended path zero-global-heap when mr==nullptr + HALO fires.
 //
 //   Field mapping per Erratum E-1:
 //     - coro_ (the design's "stored continuation") is replaced by the completion
 //       handler stored in slot_storage_ via placement-new.
-//     - result_ points at a local variable in async_lock()'s frame.
+//     - the result is the completion value the awaiting frame receives.
 //     - invoke_fn_ / destroy_fn_: type-erased pointers into slot_storage_.
-//     - All other fields (mutex_, next_, phase_, slot_, result_, slot_storage_)
-//       are unchanged from the design layout.
 //
 // Defined AFTER async_lock_guard because invoke_fn_t uses
 // expected_t<async_lock_guard> which requires async_lock_guard to be complete.
@@ -590,8 +611,9 @@ struct alignas(std::max_align_t) waiter_record {
 
     // 058 T044 (tasks.md Phase 7.5, discharges W-6 by construction): the ONLY
     // executor type ever stored here in production is asio::any_io_executor
-    // (async_lock() captures `co_await asio::this_coro::executor`, which is
-    // always this type). This static_assert proves at compile time that it
+    // (the lock op stores its handler's associated executor, the executor of
+    // the awaiting asio::awaitable<> thread, which every coroutine here
+    // declares with this default type). This static_assert proves at compile time that it
     // fits `exec_storage_`, which makes store_executor()'s
     // `sizeof(RawExecutor) > sizeof(exec_storage_)` fail arm (A7,
     // store_executor's `return false;` below) STRUCTURALLY UNREACHABLE for
@@ -603,7 +625,7 @@ struct alignas(std::max_align_t) waiter_record {
     // only record that would ever reach destroy_executor() with a null
     // destroy_exec_fn_ was a record whose store_executor() call had failed;
     // no such record is ever constructed. (Every record between construction
-    // at :1154 and a successful store_executor() at :1162 is released via
+    // at construction (placement-new) and a successful store_executor() call is released via
     // the explicit two release_ref() calls in the store_executor()-fail arm
     // above it, not via destroy_executor(); destroy_executor() is reached
     // only along paths where store_executor() already succeeded and set
@@ -742,8 +764,8 @@ bool waiter_record::store_executor(Executor&& ex) noexcept {
                     awaiter->invoke_handler(std::move(record->result_));
                 } else {
                     // 058 T024 (research.md D-6, spec FR-006 / AM-P3-2):
-                    // attached_awaiter_ is nulled ONLY at the async_lock()
-                    // coroutine tail (`:1187`), strictly AFTER this runner
+                    // attached_awaiter_ is nulled ONLY by detail::finish_lock
+                    // (CATSERAF_DETAIL_CO_AWAIT_LOCK's last part), strictly AFTER this runner
                     // invokes the handler for THIS SAME schedule (each record
                     // is resumed at most once — the single-schedule
                     // invariant: every schedule_record_resume() call site
@@ -804,9 +826,9 @@ bool waiter_record::store_executor(Executor&& ex) noexcept {
             // destructor guard, the T023/T024 traps above). This is NOT
             // closed the way the pre-grant slot-assign allocation is
             // (`store_executor`/`inherited_slot.assign` failures above fail
-            // CLOSED with `lock_alloc_failed`, `:1106-1127`): the
-            // difference is grant ORDERING, not an oversight. Slot-assign
-            // runs pre-commitment — no waiter has been granted yet, so
+            // CLOSED with `lock_alloc_failed` (the pool-exhaustion / store_executor /
+            // inherited_slot.assign failure arms): the difference is grant ORDERING, not an
+            // oversight. Slot-assign runs pre-commitment — no waiter has been granted yet, so
             // returning an error is a legitimate outcome. This post runs
             // POST-GRANT: the waiter already owns the lock (or has been
             // definitively cancelled) and MUST be resumed — there is no
@@ -845,10 +867,47 @@ static_assert(sizeof(waiter_record) <= 248,
 // The frame-local awaiter (Erratum E-2 split: intrusive identity moved to
 // waiter_record) must stay within the published ≤ 96 B ceiling so it fits in
 // the caller's coroutine-frame free space and the HALO elision (§6.4, seam #9)
-// remains viable. async_lock's await_ready/await_suspend equivalents are the
-// inline header-only async_initiate lambda below — no out-of-line escape.
+// remains viable. The lock op's await_ready/await_suspend equivalents are the
+// inline header-only async_initiate lambda in async_mutex::lock_op_ below — no
+// out-of-line escape.
 static_assert(sizeof(async_mutex_awaiter) <= 96,
               "catseraf::sync: async_mutex_awaiter exceeds the §1.1 ≤ 96 B HALO budget.");
+
+// ─────────────────────────────────────────────────────────────────────────────
+// lock_frame — the caller-owned storage of one frameless lock op (fixpp#544 §2.3).
+//
+// CATSERAF_DETAIL_CO_AWAIT_LOCK declares one in the awaiting coroutine's frame. It
+// lives from the macro to the end of the enclosing scope, so it outlives the
+// lock op's suspension; the initiation and the cancellation handler reach the
+// awaiter through it by reference. Not copyable or movable for that reason.
+// ─────────────────────────────────────────────────────────────────────────────
+struct lock_frame {
+    explicit lock_frame(async_mutex& mutex) noexcept { awaiter.mutex_ = &mutex; }
+    lock_frame(lock_frame const&) = delete;
+    lock_frame(lock_frame&&) = delete;
+    lock_frame& operator=(lock_frame const&) = delete;
+    lock_frame& operator=(lock_frame&&) = delete;
+    ~lock_frame() = default;
+
+    async_mutex_awaiter awaiter;
+};
+
+// The handler a `co_await` of the deferred lock op passes to the initiation:
+// asio::awaitable's await_transform wraps an async operation in
+// awaitable_async_op, whose handler_type is this class
+// (asio/impl/awaitable.hpp). asio gives it no public name. store_handler places
+// it in slot_storage_, and its own static_asserts check whatever is stored;
+// these name the type, so a change to it fails here. On an asio bump, re-check
+// by reading awaitable_async_op_handler's base class and members in that file.
+using lock_op_handler_t =
+    asio::detail::awaitable_async_op_handler<void(expected_t<async_lock_guard>),
+                                             asio::any_io_executor>;
+static_assert(sizeof(lock_op_handler_t) <= sizeof(async_mutex_awaiter::slot_storage_),
+              "catseraf::sync: the lock op's completion handler does not fit the awaiter's "
+              "slot_storage_.");
+static_assert(alignof(lock_op_handler_t) <= 8,
+              "catseraf::sync: the lock op's completion handler is over-aligned for the "
+              "awaiter's slot_storage_.");
 
 // ─────────────────────────────────────────────────────────────────────────────
 // 058 T006 — compile-gated free-list pop test seam (research.md D-7).
@@ -872,10 +931,11 @@ enum class async_mutex_seam_phase : std::uint8_t {
     // CAS-back-to-`not_locked`. Both arms are reachable in-contract but not
     // reliably organic on the seam-OFF coverage lane (F4 flaky ~0.3-1.5%;
     // F6 0/all-trials) — see test_async_mutex_terminal_cas_recursive_unlock.cpp.
-    unlock_pre_terminal_cas_fast,  // F4: no-waiters fast path (:1379 CAS)
-    unlock_pre_terminal_cas_fifo,  // F6: FIFO walk exhausted, all cancelled (:1439 CAS)
+    unlock_pre_terminal_cas_fast,  // F4: no-waiters fast path (unlock()'s terminal CAS)
+    unlock_pre_terminal_cas_fifo,  // F6: FIFO walk exhausted, all cancelled (unlock()'s terminal
+                                   // CAS)
 
-    // 058 Gate-B MAJOR-2 (async_mutex.hpp contended-acquire loop, ~:1250):
+    // 058 Gate-B MAJOR-2 (async_mutex.hpp's async_lock contended-acquire loop):
     // deterministic reproduction of the pre-fix `old_state` staleness
     // livelock. Two cooperating phases pin the SAME acquirer thread twice:
     //   - acq_pre_state_reload: immediately BEFORE the loop's initial
@@ -895,7 +955,7 @@ enum class async_mutex_seam_phase : std::uint8_t {
     acq_pre_notlocked_cas,
 
     // 058 Gate-B MAJOR-1 (unlock() chain-walk CAS-loss, residual walk
-    // ~:1345 / fresh FIFO walk ~:1426): pin unlock() immediately AFTER it
+    // (see unlock_pre_grant_cas_residual/_fifo): pin unlock() immediately AFTER it
     // loads a waiter's `phase_` as `queued`, BEFORE the `queued -> granted`
     // CAS, so a concurrent `on_cancel()` can win the `queued -> cancelled`
     // race first — the `ph = expected_ph` arm the coverage-design doc had
@@ -908,6 +968,8 @@ enum class async_mutex_seam_phase : std::uint8_t {
     unlock_pre_grant_cas_fifo,
 };
 
+// A test seam is mutable by design: tests install a hook, production leaves it null.
+// NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables)
 inline void (*async_mutex_test_seam)(async_mutex_seam_phase) noexcept = nullptr;
 #endif
 
@@ -934,7 +996,7 @@ inline void (*async_mutex_test_seam)(async_mutex_seam_phase) noexcept = nullptr;
 //
 // Deliberately NOT gated on active_holders_count_ (research.md D-3, Gate-A
 // both reviewers): active_holders_count_ is not a valid teardown barrier — it
-// is decremented EARLY in unlock() (:961-ish), before unlock() finishes
+// is decremented EARLY in unlock() (its active_holders_count_.fetch_sub), before unlock() finishes
 // touching state_/draining_, so a ==0 reading does not prove the mutex is
 // untouched. A holders-based OR-term would also be REDUNDANT with the
 // existing `state_ != not_locked` term, not merely "not a barrier": every
@@ -1088,44 +1150,44 @@ inline void catseraf::sync::detail::async_mutex_awaiter::on_cancel(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// T026: async_lock — awaitable coroutine (Erratum E-1 conforming).
+// T026: the lock op (Erratum E-1 conforming), as a `deferred` operation
+// (fixpp#544, .specify/544-hot-path-zero-alloc.md §2.3).
 // [2f §4.1], [2f §4.2], [2f §4.2.1], [2f §4.2.2].
 //
 // 048 (Erratum E-5): active_acquirers_count_ REMOVED (vestigial — the corrected
-// terminal condition does not read it; async_lock's initiation body from the
+// terminal condition does not read it; the initiation body from the
 // draining_ load to the state_ push is synchronous, so the reap cannot
 // interleave a half-finished acquirer on the one strand; the drain contract
 // forbids cross-thread overlap — research.md D-2/W-3b).
 //
-// async_lock is itself an asio::awaitable<expected_t<async_lock_guard>>
-// coroutine. The async_mutex_awaiter is declared as a LOCAL VARIABLE in this
-// frame — it is NOT heap-allocated via global operator new (Erratum E-1).
+// The awaiter is the caller-owned frame.awaiter (detail::lock_frame), never
+// heap-allocated via global operator new (Erratum E-1). The completion handler
+// is the one the awaiting coroutine's co_await supplies; it is stored via
+// placement-new into the awaiter's inline slot_storage_ buffer, and the
+// static_asserts beside detail::lock_op_handler_t check that it fits. The
+// executor and the cancellation slot are the handler's associated ones: the
+// awaiting thread's executor, and its cancellation state's slot after
+// CATSERAF_DETAIL_CO_AWAIT_LOCK's total reset.
 //
-// The asio completion handler (produced by use_awaitable) is stored via
-// placement-new into the awaiter's inline slot_storage_ buffer (32 B).
-// sizeof(awaitable_handler<any_io_executor, T>) == 8 B (one pointer) on
-// asio/1.36.0, leaving 24 B headroom within the 32-byte buffer.
-//
-// Result lifetime: `result` is a local variable in this frame. `awaiter.result_`
-// points at it. Both are valid from contended-path entry through co_return.
+// Equivalence with the coroutine form this replaces: diff this lambda's body
+// against the lambda async_mutex::async_lock passed to async_initiate before
+// fixpp#544 (`git log -p -- include/catseraf/sync/async_mutex.hpp` finds it).
+// Each hunk must be the source of the executor and the slot, the capture list,
+// or the name through which the body reaches the caller-owned awaiter (§2.3,
+// "The condition").
 // ─────────────────────────────────────────────────────────────────────────────
 
-inline asio::awaitable<catseraf::sync::expected_t<catseraf::sync::async_lock_guard>>
-catseraf::sync::async_mutex::async_lock(std::pmr::memory_resource* mr) noexcept {
-    using detail::async_mutex_awaiter;
+inline auto catseraf::sync::async_mutex::lock_op_(detail::lock_frame& frame,
+                                               std::pmr::memory_resource* mr) noexcept {
     using detail::waiter_phase;
     using detail::waiter_record;
 
-    async_mutex_awaiter awaiter;
-    awaiter.mutex_ = this;
-    auto bound_executor = co_await asio::this_coro::executor;
-    co_await asio::this_coro::reset_cancellation_state(asio::enable_total_cancellation{});
-    auto cancellation_state = co_await asio::this_coro::cancellation_state;
-    auto inherited_slot = cancellation_state.slot();
+    return asio::async_initiate<const asio::deferred_t&, void(expected_t<async_lock_guard>)>(
+        [this, &frame, mr](auto handler) mutable {
+            auto& awaiter = frame.awaiter;
+            auto bound_executor = asio::get_associated_executor(handler);
+            auto inherited_slot = asio::get_associated_cancellation_slot(handler);
 
-    auto result = co_await asio::async_initiate<const asio::use_awaitable_t<>&,
-                                                void(expected_t<async_lock_guard>)>(
-        [this, &awaiter, mr, bound_executor, inherited_slot](auto handler) mutable {
             if (draining_.load(std::memory_order_acquire)) {
                 std::move(handler)(expected_t<async_lock_guard>{
                     std::unexpected(error::lock_drained)});
@@ -1352,23 +1414,81 @@ catseraf::sync::async_mutex::async_lock(std::pmr::memory_resource* mr) noexcept 
                 waiter_record::release_ref(record);  // failed membership attempt
             }
         },
-        asio::use_awaitable);
+        asio::deferred);
+}
 
-    // Restore the caller coroutine's default (terminal-only) cancellation
-    // filter. async_lock()'s total-cancel enablement (set above for the
-    // acquisition) MUST be scoped strictly to this operation: per
-    // [2f §4.2.3] / §4.5.1 window 3 a stale/late `total` arriving after the
-    // operation has completed (e.g. post-grant) is a no-op and must NOT abort
-    // the caller's subsequent awaits. Leaving the filter mutated leaked
-    // `operation_aborted` into the caller (seam #17 LateSignal/GrantOrCancel).
-    co_await asio::this_coro::reset_cancellation_state(asio::enable_terminal_cancellation{});
+namespace catseraf::sync::detail {
 
+// The forwarder CATSERAF_DETAIL_CO_AWAIT_LOCK awaits; async_mutex befriends it.
+inline auto async_lock_op(async_mutex& mutex, lock_frame& frame,
+                          std::pmr::memory_resource* mr) noexcept {
+    return mutex.lock_op_(frame, mr);
+}
+
+// The post-grant tail: release the awaiter's attachment to its waiter_record, if
+// the contended path made one. It leaves record_ == nullptr, so nothing releases
+// that reference twice. Touches only public members of awaiter and record.
+inline void finish_lock(lock_frame& frame) noexcept {
+    auto& awaiter = frame.awaiter;
     if (awaiter.record_ != nullptr) {
         auto* record = awaiter.record_;
         record->attached_awaiter_.store(nullptr, std::memory_order_release);
-        detail::waiter_record::release_ref(record);
+        waiter_record::release_ref(record);
         awaiter.record_ = nullptr;
     }
+}
+
+}  // namespace catseraf::sync::detail
+
+// ─────────────────────────────────────────────────────────────────────────────
+// CATSERAF_DETAIL_CO_AWAIT_LOCK, parameters lf, out, mutex, mr — NOT SUPPORTED API.
+//
+// The frameless lock (fixpp#544, .specify/544-hot-path-zero-alloc.md §2.3), and
+// the only definition of its sequence. Inside a coroutine body it declares a
+// ::catseraf::sync::detail::lock_frame named `lf` and an
+// expected_t<async_lock_guard> named `out` in the enclosing scope, and runs
+// five parts, in this order:
+//   1. The pre-check a co_await of an awaitable performs (asio/impl/awaitable.hpp,
+//      await_transform): when throw_if_cancelled() is set and the cancellation
+//      state is already cancelled, throw asio::system_error(operation_aborted).
+//      Part 2 replaces the state and so clears cancelled(); without this check a
+//      cancellation that landed before the lock would be erased, never re-delivered.
+//   2. Reset the cancellation state to total, for the acquisition.
+//   3. co_await the deferred lock op. Both resets are always ready, so nothing
+//      runs between part 2 and part 3's own await_transform check.
+//   4. Reset to terminal, unconditionally, whatever filter the caller entered
+//      with: a total cancellation that arrives after the grant must not abort
+//      the caller's next co_await (seam #17, LateSignal/GrantOrCancel).
+//   5. finish_lock.
+// `lf` lives to the end of the enclosing scope, which outlives the lock op.
+// `mutex` is evaluated more than once, so pass a name. The caller chooses `lf`
+// and `out`, so two uses in one scope cannot collide. Never #undef'd, so
+// that inline functions in a consumer's own headers can expand it.
+// ─────────────────────────────────────────────────────────────────────────────
+// NOLINTBEGIN(cppcoreguidelines-macro-usage,bugprone-macro-parentheses): out is a declared name
+#define CATSERAF_DETAIL_CO_AWAIT_LOCK(lf, out, mutex, mr)                                         \
+    ::catseraf::sync::detail::lock_frame lf{mutex};                                               \
+    if ((co_await ::asio::this_coro::throw_if_cancelled()) &&                                     \
+        (co_await ::asio::this_coro::cancellation_state).cancelled() !=                           \
+            ::asio::cancellation_type::none) {                                                    \
+        throw ::asio::system_error(                                                               \
+            ::asio::error::make_error_code(::asio::error::operation_aborted), "co_await");        \
+    }                                                                                             \
+    co_await ::asio::this_coro::reset_cancellation_state(::asio::enable_total_cancellation{});    \
+    auto out = co_await ::catseraf::sync::detail::async_lock_op(mutex, lf, mr);                   \
+    co_await ::asio::this_coro::reset_cancellation_state(::asio::enable_terminal_cancellation{}); \
+    ::catseraf::sync::detail::finish_lock(lf)
+// NOLINTEND(cppcoreguidelines-macro-usage,bugprone-macro-parentheses)
+
+// ─────────────────────────────────────────────────────────────────────────────
+// async_lock — the public awaitable coroutine (Erratum E-1 conforming), over the
+// frameless lock op. Its own frame holds the lock_frame, so a consumer's
+// co_await of it costs that one coroutine frame.
+// ─────────────────────────────────────────────────────────────────────────────
+
+inline asio::awaitable<catseraf::sync::expected_t<catseraf::sync::async_lock_guard>>
+catseraf::sync::async_mutex::async_lock(std::pmr::memory_resource* mr) noexcept {
+    CATSERAF_DETAIL_CO_AWAIT_LOCK(frame, result, *this, mr);
     co_return result;
 }
 
@@ -1386,7 +1506,7 @@ catseraf::sync::async_mutex::async_lock(std::pmr::memory_resource* mr) noexcept 
 //
 // Erratum E-1: "resume the waiter" is now awaiter->invoke_handler(result)
 // instead of resume_fn_(result). The awaiter node is frame-local; do NOT
-// delete it — it lives in async_lock()'s coroutine frame.
+// delete it — it lives in the awaiting frame's detail::lock_frame.
 // ─────────────────────────────────────────────────────────────────────────────
 
 inline void catseraf::sync::async_mutex::unlock() noexcept {
@@ -1576,7 +1696,7 @@ inline void catseraf::sync::async_mutex::unlock() noexcept {
 //
 // The drain is UNINTERRUPTIBLE: co_await disable_cancellation() at entry so
 // teardown always runs to completion (contract E-5; matches Session::close's
-// disable_cancellation, session.cpp:1334).
+// disable_cancellation, Session::close in session.cpp).
 // ─────────────────────────────────────────────────────────────────────────────
 inline asio::awaitable<catseraf::sync::expected_t<void>>
 catseraf::sync::async_mutex::cancel_and_drain() noexcept {
@@ -1618,7 +1738,7 @@ catseraf::sync::async_mutex::cancel_and_drain() noexcept {
     }
 
     // Step 4: set draining_ — gates new acquirers (fast-fail lock_drained
-    // at async_lock entry :780/:868). Published BEFORE the reap so a new
+    // at async_lock's entry check and its pre-enrol re-check). Published BEFORE the reap so a new
     // acquirer entering after this store is guaranteed to fast-fail.
     auto bound_ex = co_await asio::this_coro::executor;
     draining_.store(true, std::memory_order_release);
@@ -1650,7 +1770,7 @@ catseraf::sync::async_mutex::cancel_and_drain() noexcept {
                 chain->result_ = expected_t<async_lock_guard>{
                     std::unexpected(error::lock_aborted)};
                 detail::waiter_record::release_ref(chain);  // list membership
-                schedule_record_resume(chain);  // ++in_flight_resumers_ inside
+                schedule_record_resume(chain);              // ++in_flight_resumers_ inside
             } else {
                 // CAS lost: granted (holder will quiesce) or the waiter's
                 // own on_cancel beat the reaper. Drop list membership only.
@@ -1686,7 +1806,7 @@ catseraf::sync::async_mutex::cancel_and_drain() noexcept {
     // Must NOT terminate on active_holders_count_==0 alone — in_flight_resumers_
     // is the UAF barrier (research.md D-2; fixes P1-1).
     // 058 T016 (research.md D-2): ACQUIRE — paired with the RELEASE decrement
-    // in the resume runner (:626-ish, `fetch_sub(..., release)`). Observing 0
+    // in the resume runner (`in_flight_resumers_.fetch_sub(..., release)`). Observing 0
     // here happens-before every write the runner made into mutex-owned pool
     // storage, so a caller that destroys the mutex immediately after this
     // drain returns cannot race those writes (contracts/async_mutex-
@@ -1709,9 +1829,8 @@ catseraf::sync::async_mutex::cancel_and_drain() noexcept {
     // no co_await between them) — a reentrant caller observing draining_complete_
     // also observes state_==not_locked (research.md D-2 step 5).
     uintptr_t expected_state = locked_no_waiters;
-    bool finalized = state_.compare_exchange_strong(expected_state, not_locked,
-                                                    std::memory_order_acq_rel,
-                                                    std::memory_order_acquire);
+    bool finalized = state_.compare_exchange_strong(
+        expected_state, not_locked, std::memory_order_acq_rel, std::memory_order_acquire);
     // P3-2 (Gate B): the loop only breaks once both lists are empty in a pass, so the
     // drain holds the lock (locked_no_waiters) at this point and the CAS is invariant.
     // Assert it — an internal regression must NOT publish draining_complete_ while
